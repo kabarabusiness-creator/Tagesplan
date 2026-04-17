@@ -170,12 +170,17 @@ Schreibe immer auf Deutsch. Nutze eine übersichtliche Struktur mit Zeitblöcken
 Halte den Plan knapp und handlungsorientiert."""
 
 
-def generate_tagesplan(events: list[dict], mails: list[dict]) -> str:
+def generate_tagesplan(
+    events: list[dict],
+    mails: list[dict],
+    cal_error: bool = False,
+    mail_error: bool = False,
+) -> str:
     client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
 
-    today_str      = datetime.now().strftime("%A, %d. %B %Y")
-    events_text    = _format_events(events)
-    emails_text    = _format_emails(mails)
+    today_str   = datetime.now().strftime("%A, %d. %B %Y")
+    events_text = "⚠ Kalender konnte nicht abgerufen werden." if cal_error else _format_events(events)
+    emails_text = "⚠ E-Mails konnten nicht abgerufen werden." if mail_error else _format_emails(mails)
 
     prompt = f"""Erstelle meinen Tagesplan für **{today_str}**.
 
@@ -237,15 +242,31 @@ def main():
     print(f"[{ts()}] Tagesplan wird erstellt …")
 
     print(f"[{ts()}] Google Calendar wird abgerufen …")
-    events = get_calendar_events()
-    print(f"         → {len(events)} Termin(e) gefunden.")
+    cal_error = False
+    try:
+        events = get_calendar_events()
+        print(f"         → {len(events)} Termin(e) gefunden.")
+    except Exception as e:
+        print(f"         ⚠ Google Calendar Fehler: {e}")
+        events = []
+        cal_error = True
 
     print(f"[{ts()}] Strato IMAP wird geprüft …")
-    mails = get_unanswered_emails()
-    print(f"         → {len(mails)} unbeantwortete Mail(s) gefunden.")
+    mail_error = False
+    try:
+        mails = get_unanswered_emails()
+        print(f"         → {len(mails)} unbeantwortete Mail(s) gefunden.")
+    except Exception as e:
+        print(f"         ⚠ IMAP Fehler: {e}")
+        mails = []
+        mail_error = True
 
     print(f"[{ts()}] Claude generiert den Tagesplan …")
-    plan = generate_tagesplan(events, mails)
+    try:
+        plan = generate_tagesplan(events, mails, cal_error=cal_error, mail_error=mail_error)
+    except Exception as e:
+        print(f"         ⚠ Claude API Fehler: {e}")
+        raise
 
     print(f"[{ts()}] Plan wird per E-Mail versendet …")
     send_tagesplan(plan)
