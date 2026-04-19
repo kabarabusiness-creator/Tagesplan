@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Richtet den täglichen Cron-Job (08:00 Uhr) ein.
+# Richtet den täglichen Cron-Job (08:00 Uhr Europe/Berlin) ein.
 # Voraussetzung: .env ist befüllt, Google-Auth wurde bereits einmalig
 #                mit `python3 tagesplan.py` im Browser abgeschlossen.
 
@@ -10,7 +10,10 @@ PYTHON="$(which python3)"
 LOG_DIR="$SCRIPT_DIR/logs"
 LOG_FILE="$LOG_DIR/tagesplan.log"
 CRON_MARKER="tagesplan.py"
-CRON_JOB="0 8 * * * $PYTHON $SCRIPT_DIR/tagesplan.py >> $LOG_FILE 2>&1"
+
+# TZ=Europe/Berlin stellt sicher, dass der Job um 08:00 Berliner Zeit läuft,
+# unabhängig von der Server-Zeitzone.
+CRON_JOB="TZ=Europe/Berlin 0 8 * * * $PYTHON $SCRIPT_DIR/tagesplan.py >> $LOG_FILE 2>&1"
 
 mkdir -p "$LOG_DIR"
 
@@ -26,4 +29,4 @@ echo "Nächste Schritte falls noch nicht erledigt:"
 echo "  1. cp .env.example .env && nano .env   (Zugangsdaten eintragen)"
 echo "  2. Google credentials.json in dieses Verzeichnis legen"
 echo "  3. python3 tagesplan.py                (einmalige Google-Browser-Auth)"
-echo "  4. Danach läuft alles automatisch täglich um 08:00 Uhr."
+echo "  4. Danach läuft alles automatisch täglich um 08:00 Uhr (Europe/Berlin)."

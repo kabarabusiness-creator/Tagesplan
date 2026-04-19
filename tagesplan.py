@@ -12,6 +12,7 @@ import email
 import email.header
 import smtplib
 import pickle
+import traceback
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from datetime import datetime, timedelta, timezone
@@ -27,17 +28,19 @@ from googleapiclient.discovery import build
 load_dotenv()
 
 # ── Konfiguration ─────────────────────────────────────────────────────────────
-STRATO_EMAIL       = os.environ["STRATO_EMAIL"]
-STRATO_PASSWORD    = os.environ["STRATO_PASSWORD"]
-STRATO_IMAP_HOST   = os.getenv("STRATO_IMAP_HOST", "imap.strato.de")
-STRATO_IMAP_PORT   = int(os.getenv("STRATO_IMAP_PORT", "993"))
-STRATO_SMTP_HOST   = os.getenv("STRATO_SMTP_HOST", "smtp.strato.de")
-STRATO_SMTP_PORT   = int(os.getenv("STRATO_SMTP_PORT", "465"))
-ANTHROPIC_API_KEY  = os.environ["ANTHROPIC_API_KEY"]
-KALTAKQUISE_DAUER  = os.getenv("KALTAKQUISE_DAUER", "1 Stunde")
-TIMEZONE           = os.getenv("TIMEZONE", "Europe/Berlin")
-EMAIL_MAX_COUNT    = int(os.getenv("EMAIL_MAX_COUNT", "20"))
-EMAIL_LOOKBACK_DAYS = int(os.getenv("EMAIL_LOOKBACK_DAYS", "7"))
+STRATO_EMAIL          = os.environ["STRATO_EMAIL"]
+STRATO_PASSWORD       = os.environ["STRATO_PASSWORD"]
+STRATO_IMAP_HOST      = os.getenv("STRATO_IMAP_HOST", "imap.strato.de")
+STRATO_IMAP_PORT      = int(os.getenv("STRATO_IMAP_PORT", "993"))
+STRATO_SMTP_HOST      = os.getenv("STRATO_SMTP_HOST", "smtp.strato.de")
+STRATO_SMTP_PORT      = int(os.getenv("STRATO_SMTP_PORT", "465"))
+ANTHROPIC_API_KEY     = os.environ["ANTHROPIC_API_KEY"]
+KALTAKQUISE_DAUER     = os.getenv("KALTAKQUISE_DAUER", "1 Stunde")
+KALTAKQUISE_UHRZEIT   = os.getenv("KALTAKQUISE_UHRZEIT", "09:00")
+TIMEZONE              = os.getenv("TIMEZONE", "Europe/Berlin")
+EMAIL_MAX_COUNT       = int(os.getenv("EMAIL_MAX_COUNT", "20"))
+EMAIL_LOOKBACK_DAYS   = int(os.getenv("EMAIL_LOOKBACK_DAYS", "7"))
+PLAN_EMPFAENGER_EMAIL = os.getenv("PLAN_EMPFAENGER_EMAIL", STRATO_EMAIL)
 
 SCRIPT_DIR       = os.path.dirname(os.path.abspath(__file__))
 TOKEN_PATH       = os.path.join(SCRIPT_DIR, "token.pickle")
@@ -124,6 +127,7 @@ def get_unanswered_emails() -> list[dict]:
     """
     Gibt E-Mails der letzten EMAIL_LOOKBACK_DAYS Tage zurück,
     die nicht mit dem ANSWERED-Flag markiert sind.
+    Eigene Mails (From == STRATO_EMAIL) werden ignoriert.
     """
     since = (datetime.now() - timedelta(days=EMAIL_LOOKBACK_DAYS)).strftime("%d-%b-%Y")
     results = []
@@ -132,21 +136,24 @@ def get_unanswered_emails() -> list[dict]:
         conn.login(STRATO_EMAIL, STRATO_PASSWORD)
         conn.select("INBOX")
 
-        # Alle Mails seit `since`
         _, all_ids_raw = conn.search(None, f"SINCE {since}")
         all_ids = set(all_ids_raw[0].split()) if all_ids_raw[0] else set()
 
-        # Bereits beantwortete Mails
         _, answered_raw = conn.search(None, "ANSWERED")
         answered = set(answered_raw[0].split()) if answered_raw[0] else set()
 
         pending = all_ids - answered
+        own_addr = STRATO_EMAIL.lower()
         for msg_id in sorted(pending)[-EMAIL_MAX_COUNT:]:
             _, msg_data = conn.fetch(msg_id, "(RFC822)")
             msg = email.message_from_bytes(msg_data[0][1])
+            sender = _decode_header(msg.get("From", ""))
+            # Eigene Mails überspringen
+            if own_addr in sender.lower():
+                continue
             results.append({
                 "subject": _decode_header(msg.get("Subject", "(Kein Betreff)")),
-                "from":    _decode_header(msg.get("From", "")),
+                "from":    sender,
                 "date":    msg.get("Date", ""),
             })
 
@@ -170,15 +177,26 @@ Schreibe immer auf Deutsch. Nutze eine übersichtliche Struktur mit Zeitblöcken
 Halte den Plan knapp und handlungsorientiert."""
 
 
-def generate_tagesplan(events: list[dict], mails: list[dict]) -> str:
+def generate_tagesplan(
+    events: list[dict],
+    mails: list[dict],
+    calendar_error: str = "",
+    mail_error: str = "",
+) -> str:
     client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
 
-    today_str      = datetime.now().strftime("%A, %d. %B %Y")
-    events_text    = _format_events(events)
-    emails_text    = _format_emails(mails)
+    today_str   = datetime.now(ZoneInfo(TIMEZONE)).strftime("%A, %d. %B %Y")
+    events_text = _format_events(events)
+    emails_text = _format_emails(mails)
+
+    error_hints = ""
+    if calendar_error:
+        error_hints += f"\n⚠️ Google Calendar konnte nicht abgerufen werden ({calendar_error}). Termine fehlen im Plan.\n"
+    if mail_error:
+        error_hints += f"\n⚠️ Strato IMAP konnte nicht abgerufen werden ({mail_error}). Mails fehlen im Plan.\n"
 
     prompt = f"""Erstelle meinen Tagesplan für **{today_str}**.
-
+{error_hints}
 **Kalendertermine heute:**
 {events_text}
 
@@ -186,11 +204,11 @@ def generate_tagesplan(events: list[dict], mails: list[dict]) -> str:
 {emails_text}
 
 **Feste Aufgabe:**
-  • Kaltakquise-Block: {KALTAKQUISE_DAUER} (Telefon-Neukundengewinnung, möglichst am Vormittag)
+  • Kaltakquise-Block: {KALTAKQUISE_DAUER} ab {KALTAKQUISE_UHRZEIT} Uhr (Telefon-Neukundengewinnung, möglichst am Vormittag – nur verschieben wenn ein Termin dagegen steht)
 
 Erstelle einen Tagesplan mit:
 1. Fixen Kalender-Terminen zu ihren exakten Zeiten
-2. Kaltakquise-Block (am Vormittag, wenn kein Termin dagegen steht)
+2. Kaltakquise-Block ab {KALTAKQUISE_UHRZEIT} Uhr (oder nächstmöglichem freiem Slot am Vormittag)
 3. E-Mail-Block: konkrete Priorisierung welche Mails zuerst beantwortet werden sollten
 4. Sinnvollen Pausen
 5. Kurzem Abschluss-Fazit: Anzahl Termine, Mails, wichtigste Prioritäten"""
@@ -202,7 +220,7 @@ Erstelle einen Tagesplan mit:
             {
                 "type": "text",
                 "text": SYSTEM_PROMPT,
-                "cache_control": {"type": "ephemeral"},  # Prompt-Caching für System-Prompt
+                "cache_control": {"type": "ephemeral"},
             }
         ],
         messages=[{"role": "user", "content": prompt}],
@@ -213,39 +231,55 @@ Erstelle einen Tagesplan mit:
 # ── E-Mail versenden ──────────────────────────────────────────────────────────
 
 def send_tagesplan(plan_text: str):
-    today_str = datetime.now().strftime("%d.%m.%Y")
-    subject   = f"📋 Dein Tagesplan – {today_str}"
+    today_str = datetime.now(ZoneInfo(TIMEZONE)).strftime("%d.%m.%Y")
+    subject   = f"Dein Tagesplan – {today_str}"
 
-    msg               = MIMEMultipart("alternative")
-    msg["Subject"]    = subject
-    msg["From"]       = STRATO_EMAIL
-    msg["To"]         = STRATO_EMAIL
+    msg            = MIMEMultipart("alternative")
+    msg["Subject"] = subject
+    msg["From"]    = STRATO_EMAIL
+    msg["To"]      = PLAN_EMPFAENGER_EMAIL
 
     msg.attach(MIMEText(plan_text, "plain", "utf-8"))
 
     with smtplib.SMTP_SSL(STRATO_SMTP_HOST, STRATO_SMTP_PORT) as server:
         server.login(STRATO_EMAIL, STRATO_PASSWORD)
-        server.sendmail(STRATO_EMAIL, STRATO_EMAIL, msg.as_string())
+        server.sendmail(STRATO_EMAIL, PLAN_EMPFAENGER_EMAIL, msg.as_string())
 
-    print(f"  ✓ Tagesplan an {STRATO_EMAIL} gesendet.")
+    print(f"  ✓ Tagesplan an {PLAN_EMPFAENGER_EMAIL} gesendet.")
 
 
 # ── Hauptprogramm ─────────────────────────────────────────────────────────────
 
 def main():
-    ts = lambda: datetime.now().strftime("%H:%M:%S")
+    ts = lambda: datetime.now(ZoneInfo(TIMEZONE)).strftime("%H:%M:%S")
     print(f"[{ts()}] Tagesplan wird erstellt …")
 
+    # Google Calendar – Fehler werden abgefangen; Plan läuft trotzdem
     print(f"[{ts()}] Google Calendar wird abgerufen …")
-    events = get_calendar_events()
-    print(f"         → {len(events)} Termin(e) gefunden.")
+    calendar_error = ""
+    events: list[dict] = []
+    try:
+        events = get_calendar_events()
+        print(f"         → {len(events)} Termin(e) gefunden.")
+    except Exception as exc:
+        calendar_error = str(exc)
+        print(f"         ⚠ Fehler: {calendar_error}")
+        traceback.print_exc()
 
+    # Strato IMAP – Fehler werden abgefangen; Plan läuft trotzdem
     print(f"[{ts()}] Strato IMAP wird geprüft …")
-    mails = get_unanswered_emails()
-    print(f"         → {len(mails)} unbeantwortete Mail(s) gefunden.")
+    mail_error = ""
+    mails: list[dict] = []
+    try:
+        mails = get_unanswered_emails()
+        print(f"         → {len(mails)} unbeantwortete Mail(s) gefunden.")
+    except Exception as exc:
+        mail_error = str(exc)
+        print(f"         ⚠ Fehler: {mail_error}")
+        traceback.print_exc()
 
     print(f"[{ts()}] Claude generiert den Tagesplan …")
-    plan = generate_tagesplan(events, mails)
+    plan = generate_tagesplan(events, mails, calendar_error, mail_error)
 
     print(f"[{ts()}] Plan wird per E-Mail versendet …")
     send_tagesplan(plan)
